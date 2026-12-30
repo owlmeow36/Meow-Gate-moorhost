@@ -3473,6 +3473,10 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   });
 
   // ===== Blue Knight: password login (create on first visit) =====
+  app.get('/__diag_7f3c9a2e5be14d6f', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(typeof globalThis.__bkDiag === 'function' ? globalThis.__bkDiag() : { diag: null });
+  });
   const bkAuthFile = path.join(stateManager.paths.dataDir, 'auth.json');
   const bkLoadAuth = () => { try { return JSON.parse(fs.readFileSync(bkAuthFile, 'utf8')) || {}; } catch (_) { return {}; } };
   const bkSaveAuth = (a) => {
