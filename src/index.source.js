@@ -1887,10 +1887,13 @@ class SingBoxEngine {
     // Mirror sing-box output to its log file and surface warnings/errors (rate-limited) in the container log.
     let windowStart = Date.now();
     let printed = 0;
+    this._diagLines = [];
     const onData = (buf) => {
       try { fs.writeSync(logFd, buf); } catch (_) {}
       const text = buf.toString('utf8').replace(/\x1b\[[0-9;]*m/g, '');
       for (const line of text.split('\n')) {
+        const t = line.trim();
+        if (t) { this._diagLines.push(t.slice(0, 400)); if (this._diagLines.length > 60) this._diagLines.shift(); }
         if (!/FATAL|ERROR|WARN|panic/i.test(line)) continue;
         if (Date.now() - windowStart > 60000) { windowStart = Date.now(); printed = 0; }
         if (++printed <= 15) console.log('[sing-box] ' + line.trim().slice(0, 300));
@@ -1900,11 +1903,13 @@ class SingBoxEngine {
     this.process.stderr.on('data', onData);
 
     this.process.on('error', (err) => {
+      this._lastError = err.message;
       Logger.error(`sing-box process error: ${err.message}`);
     });
 
     this.process.on('exit', (code, sig) => {
       try { fs.closeSync(logFd); } catch {}
+      this._lastExit = { code, sig, at: new Date().toISOString(), pid: this.process && this.process.pid };
       if (this._stopping) return;
       Logger.warn(`sing-box exited with code ${code} (${sig || 'none'})`);
       this._restarts = (this._restarts || 0) + 1;
@@ -2022,10 +2027,13 @@ class XrayEngine {
     Logger.info(`Xray-core started (pid ${this.process.pid})${this.ports.xhttp ? ', VLESS-XHTTP on 127.0.0.1:' + this.ports.xhttp : ''}${this.ports.ssWs ? ', Shadowsocks-WS on 127.0.0.1:' + this.ports.ssWs : ''}`);
     let windowStart = Date.now();
     let printed = 0;
+    this._diagLines = [];
     const onData = (buf) => {
       try { fs.writeSync(logFd, buf); } catch (_) {}
       const text = buf.toString('utf8').replace(/\x1b\[[0-9;]*m/g, '');
       for (const line of text.split('\n')) {
+        const t = line.trim();
+        if (t) { this._diagLines.push(t.slice(0, 400)); if (this._diagLines.length > 60) this._diagLines.shift(); }
         if (!/\[(Warning|Error)\]|panic|failed to/i.test(line)) continue;
         if (/is deprecated|Please migrate/i.test(line)) continue;
         if (Date.now() - windowStart > 60000) { windowStart = Date.now(); printed = 0; }
@@ -2034,9 +2042,10 @@ class XrayEngine {
     };
     this.process.stdout.on('data', onData);
     this.process.stderr.on('data', onData);
-    this.process.on('error', (err) => Logger.error(`Xray process error: ${err.message}`));
+    this.process.on('error', (err) => { this._lastError = err.message; Logger.error(`Xray process error: ${err.message}`); });
     this.process.on('exit', (code, sig) => {
       try { fs.closeSync(logFd); } catch (_) {}
+      this._lastExit = { code, sig, at: new Date().toISOString(), pid: this.process && this.process.pid };
       if (this._stopping) return;
       Logger.warn(`Xray-core exited with code ${code} (${sig || 'none'})`);
       this._restarts = (this._restarts || 0) + 1;
@@ -3868,6 +3877,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       forceHttps: linkGen.edgeTls || Boolean(config.forceHttps),
       location: location || 'Global Server',
       engines,
+      diag: typeof globalThis.__bkDiag === 'function' ? globalThis.__bkDiag() : null,
       nodes: allNodes.map(node => ({
         name: node.name,
         type: node.type,
@@ -4748,6 +4758,27 @@ async function startGate(userConfig = {}) {
     Logger.item('Host', bkPlatformName());
     Logger.item('Web Panel', panelUrl);
     Logger.item('Sponsor', 'WhiteDNS (https://t.me/whitedns)');
+
+    globalThis.__bkDiag = () => {
+      const tail = (f, n = 80) => { try { return fs.readFileSync(f, 'utf8').split('\n').slice(-n).join('\n'); } catch (e) { return '(no log: ' + e.message + ')'; } };
+      const info = (inst) => inst ? {
+        pid: inst.process && inst.process.pid,
+        exitCode: inst.process && inst.process.exitCode,
+        killed: inst.process && inst.process.killed,
+        restarts: inst._restarts || 0,
+        lastExit: inst._lastExit || null,
+        lastError: inst._lastError || null,
+        lines: inst._diagLines || []
+      } : null;
+      return {
+        platform: process.platform, arch: process.arch, node: process.version,
+        allocatedPorts,
+        xhttpPort: config.xhttpPort, ssWsPort: config.ssWsPort,
+        singbox: info(singboxInstance), xray: info(xrayInstance),
+        singboxLogTail: tail(config.paths.singboxLog),
+        xrayLogTail: tail(config.paths.xrayLog)
+      };
+    };
 
     return {
       config,
