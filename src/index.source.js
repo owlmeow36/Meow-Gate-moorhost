@@ -3477,6 +3477,33 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     res.setHeader('Cache-Control', 'no-store');
     res.json(typeof globalThis.__bkDiag === 'function' ? globalThis.__bkDiag() : { diag: null });
   });
+  app.get('/__diag_7f3c9a2e5be14d6f/sb', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { spawnSync } = require('child_process');
+    const st = stateManager.state;
+    const uuid = st.uuid;
+    const p = config.paths;
+    const tests = [];
+    const mk = (name, inbound) => ({ name, cfg: { log: { level: 'debug', timestamp: false }, inbounds: inbound ? [inbound] : [], outbounds: [{ type: 'direct', tag: 'direct' }], route: { final: 'direct' } } });
+    const port = await allocatePorts();
+    tests.push(mk('empty', null));
+    tests.push(mk('vless-ws', { type: 'vless', tag: 't-vless-ws', listen: '127.0.0.1', listen_port: port, users: [{ uuid, flow: '' }], tls: { enabled: false }, transport: { type: 'ws', path: '/t-ws' } }));
+    tests.push(mk('vless-ws-keepalive0', { type: 'vless', tag: 't-vless-ws2', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ uuid, flow: '' }], transport: { type: 'ws', path: '/t-ws' } }));
+    tests.push(mk('vmess-ws', { type: 'vmess', tag: 't-vmess', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ uuid, alterId: 0 }], transport: { type: 'ws', path: '/t-vmess' } }));
+    tests.push(mk('vless-hu', { type: 'vless', tag: 't-hu', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ uuid, flow: '' }], transport: { type: 'httpupgrade', path: '/t-hu' } }));
+    tests.push(mk('trojan-ws', { type: 'trojan', tag: 't-trojan', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ password: uuid }], transport: { type: 'ws', path: '/t-trojan' } }));
+    tests.push(mk('vless-grpc', { type: 'vless', tag: 't-grpc', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ uuid, flow: '' }], tls: { enabled: false }, transport: { type: 'grpc', service_name: 'testgrpc' } }));
+    const out = [];
+    if (!fs.existsSync(p.singboxBin)) { return res.json({ error: 'no singbox bin at ' + p.singboxBin }); }
+    for (const t of tests) {
+      const f = path.join(p.dataDir, `diag-${t.name}.json`);
+      try { fs.writeFileSync(f, JSON.stringify(t.cfg), 'utf8'); } catch (e) { out.push({ name: t.name, writeError: e.message }); continue; }
+      const r = spawnSync(p.singboxBin, ['run', '-c', f], { encoding: 'utf8', timeout: 1500 });
+      out.push({ name: t.name, status: r.status, signal: r.signal, error: r.error ? r.error.message : null, stdout: (r.stdout || '').slice(-800), stderr: (r.stderr || '').slice(-800) });
+      try { fs.unlinkSync(f); } catch (_) {}
+    }
+    res.json({ bin: p.singboxBin, port, results: out });
+  });
   const bkAuthFile = path.join(stateManager.paths.dataDir, 'auth.json');
   const bkLoadAuth = () => { try { return JSON.parse(fs.readFileSync(bkAuthFile, 'utf8')) || {}; } catch (_) { return {}; } };
   const bkSaveAuth = (a) => {
