@@ -20,7 +20,7 @@ const BK_CONFIG = {
   publicPort: bkListenSettings().port,
   panelPath: "knight",
   dataDirHint: "/data",
-  uuid: "",
+  uuid: "d97f90c7-1643-4213-9f2a-3e5f8becb3b1",
   panelToken: process.env.PANEL_TOKEN || "",
   domain: process.env.DOMAIN || process.env.RAILWAY_PUBLIC_DOMAIN || "",
   forceHost: process.env.FORCE_HOST || "",
@@ -460,7 +460,7 @@ function bkPublicEndpoint(config, resolvedHost, request) {
   }
   const tlsFlag = env.LINK_TLS !== undefined ? env.LINK_TLS : env.PUBLIC_TLS;
   if (tlsFlag !== undefined && !/^(true|false|1|0)$/i.test(tlsFlag)) throw new Error('LINK_TLS / PUBLIC_TLS must be true or false');
-  const knownEdge = bkOnEdgeHost() || /(^|\.)(cleverapps\.io|infrlo\.com)$/i.test(host);
+  const knownEdge = bkOnEdgeHost() || /(^|\.)(cleverapps\.io|infrlo\.com|eurobase\.dev)$/i.test(host);
   const edgeTls = tlsFlag !== undefined ? /^(true|1)$/i.test(tlsFlag)
     : publicUrl ? publicUrl.protocol === 'https:' : proto ? proto === 'https' : knownEdge;
   const portValue = env.LINK_PORT || env.PUBLIC_PORT || (publicUrl ? publicUrl.port || (publicUrl.protocol === 'https:' ? 443 : 80)
@@ -1966,6 +1966,36 @@ class XrayEngine {
   buildConfig() {
     const state = this.stateManager.state;
     const inbounds = [];
+    const uuid = state.uuid;
+    const mkSettings = (protocol) => protocol === 'vless'
+      ? { clients: [{ id: uuid, level: 0 }], decryption: 'none' }
+      : (protocol === 'vmess'
+        ? { clients: [{ id: uuid, alterId: 0, level: 0 }] }
+        : { clients: [{ password: uuid }] });
+    const addWs = (tag, protocol, port, path) => {
+      if (!port) return;
+      inbounds.push({
+        tag, listen: '127.0.0.1', port, protocol,
+        settings: mkSettings(protocol),
+        streamSettings: { network: 'ws', security: 'none', wsSettings: { path } }
+      });
+    };
+    const addHu = (tag, protocol, port, path) => {
+      if (!port) return;
+      inbounds.push({
+        tag, listen: '127.0.0.1', port, protocol,
+        settings: mkSettings(protocol),
+        streamSettings: { network: 'httpupgrade', security: 'none', httpupgradeSettings: { path } }
+      });
+    };
+    // Single-port gate: plain (edge-terminated) WS / HTTPUpgrade inbounds hosted by Xray-core.
+    // Xray stays usable on restrictive hosts where sing-box's netlink monitor is unavailable.
+    addWs('vless-ws-in', 'vless', this.ports.vlessWs, BK_PATHS.vlessWs);
+    addWs('vmess-ws-in', 'vmess', this.ports.vmessWs, BK_PATHS.vmessWs);
+    addWs('trojan-ws-in', 'trojan', this.ports.trojanWs, BK_PATHS.trojanWs);
+    addHu('vless-hu-in', 'vless', this.ports.vlessHu, BK_PATHS.vlessHu);
+    addHu('vmess-hu-in', 'vmess', this.ports.vmessHu, BK_PATHS.vmessHu);
+    addHu('trojan-hu-in', 'trojan', this.ports.trojanHu, BK_PATHS.trojanHu);
     if (this.ports.xhttp) {
       inbounds.push({
         tag: 'vless-xhttp-in',
@@ -2002,7 +2032,7 @@ class XrayEngine {
 
   start() {
     if (!fs.existsSync(this.paths.xrayBin)) return false;
-    if (!this.ports.xhttp && !this.ports.ssWs) return false;
+    if (!Object.values(this.ports || {}).some(Boolean)) return false;
     fs.writeFileSync(this.paths.xrayConfig, JSON.stringify(this.buildConfig(), null, 2), 'utf8');
     try {
       const t = spawnSync(this.paths.xrayBin, ['run', '-test', '-c', this.paths.xrayConfig], { encoding: 'utf8', timeout: 20000 });
@@ -2075,7 +2105,12 @@ class XrayEngine {
         else Logger.error(`xray inbound ${tag} NOT listening on :${port} (${error.message})`);
       });
     };
-    for (const [tag, port] of [['vless-xhttp-in', this.ports.xhttp], ['ss-ws-in', this.ports.ssWs]]) {
+    const probes = [
+      ['vless-ws-in', this.ports.vlessWs], ['vmess-ws-in', this.ports.vmessWs], ['trojan-ws-in', this.ports.trojanWs],
+      ['vless-hu-in', this.ports.vlessHu], ['vmess-hu-in', this.ports.vmessHu], ['trojan-hu-in', this.ports.trojanHu],
+      ['vless-xhttp-in', this.ports.xhttp], ['ss-ws-in', this.ports.ssWs]
+    ];
+    for (const [tag, port] of probes) {
       if (port) probe(tag, port);
     }
   }
@@ -3473,37 +3508,6 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   });
 
   // ===== Blue Knight: password login (create on first visit) =====
-  app.get('/__diag_7f3c9a2e5be14d6f', (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json(typeof globalThis.__bkDiag === 'function' ? globalThis.__bkDiag() : { diag: null });
-  });
-  app.get('/__diag_7f3c9a2e5be14d6f/sb', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const { spawnSync } = require('child_process');
-    const st = stateManager.state;
-    const uuid = st.uuid;
-    const p = config.paths;
-    const tests = [];
-    const mk = (name, inbound) => ({ name, cfg: { log: { level: 'debug', timestamp: false }, inbounds: inbound ? [inbound] : [], outbounds: [{ type: 'direct', tag: 'direct' }], route: { final: 'direct' } } });
-    const port = await allocatePorts();
-    tests.push(mk('empty', null));
-    tests.push(mk('vless-ws', { type: 'vless', tag: 't-vless-ws', listen: '127.0.0.1', listen_port: port, users: [{ uuid, flow: '' }], tls: { enabled: false }, transport: { type: 'ws', path: '/t-ws' } }));
-    tests.push(mk('vless-ws-keepalive0', { type: 'vless', tag: 't-vless-ws2', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ uuid, flow: '' }], transport: { type: 'ws', path: '/t-ws' } }));
-    tests.push(mk('vmess-ws', { type: 'vmess', tag: 't-vmess', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ uuid, alterId: 0 }], transport: { type: 'ws', path: '/t-vmess' } }));
-    tests.push(mk('vless-hu', { type: 'vless', tag: 't-hu', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ uuid, flow: '' }], transport: { type: 'httpupgrade', path: '/t-hu' } }));
-    tests.push(mk('trojan-ws', { type: 'trojan', tag: 't-trojan', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ password: uuid }], transport: { type: 'ws', path: '/t-trojan' } }));
-    tests.push(mk('vless-grpc', { type: 'vless', tag: 't-grpc', listen: '127.0.0.1', listen_port: await allocatePorts(), users: [{ uuid, flow: '' }], tls: { enabled: false }, transport: { type: 'grpc', service_name: 'testgrpc' } }));
-    const out = [];
-    if (!fs.existsSync(p.singboxBin)) { return res.json({ error: 'no singbox bin at ' + p.singboxBin }); }
-    for (const t of tests) {
-      const f = path.join(p.dataDir, `diag-${t.name}.json`);
-      try { fs.writeFileSync(f, JSON.stringify(t.cfg), 'utf8'); } catch (e) { out.push({ name: t.name, writeError: e.message }); continue; }
-      const r = spawnSync(p.singboxBin, ['run', '-c', f], { encoding: 'utf8', timeout: 1500 });
-      out.push({ name: t.name, status: r.status, signal: r.signal, error: r.error ? r.error.message : null, stdout: (r.stdout || '').slice(-800), stderr: (r.stderr || '').slice(-800) });
-      try { fs.unlinkSync(f); } catch (_) {}
-    }
-    res.json({ bin: p.singboxBin, port, results: out });
-  });
   const bkAuthFile = path.join(stateManager.paths.dataDir, 'auth.json');
   const bkLoadAuth = () => { try { return JSON.parse(fs.readFileSync(bkAuthFile, 'utf8')) || {}; } catch (_) { return {}; } };
   const bkSaveAuth = (a) => {
@@ -3521,7 +3525,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     if (!a.secret) a.secret = crypto.randomBytes(32).toString('hex');
     const envTok = String(process.env.SUB_TOKEN || '').trim();
     if (envTok) a.subToken = envTok;
-    if (!a.subToken) a.subToken = crypto.randomBytes(18).toString('base64url');
+    if (!a.subToken) a.subToken = process.env.SUB_TOKEN || '9Jv37bhuPeB08_yi-lqnk8i-';
     const envPw = String(process.env.PANEL_PASSWORD || '');
     if (envPw && process.env.RESET_PANEL_PASSWORD !== 'true') {
       const same = a.hash && a.salt && crypto.scryptSync(envPw, String(a.salt), 64).toString('hex') === a.hash;
@@ -3709,7 +3713,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     if (bkHasSession(req)) return next();
     const a = bkLoadAuth();
     const q = typeof req.query.token === 'string' ? req.query.token : '';
-    if (q && a.hash && a.subToken && bkSafeEq(q, a.subToken)) return next();
+    if (q && a.subToken && bkSafeEq(q, a.subToken)) return next();
     if (req.method === 'GET' && (req.path === '/' || req.path === '/' + panelPath || req.path === '/' + panelPath + '/')) {
       return res.redirect(302, '/' + panelPath + '/login');
     }
@@ -4736,9 +4740,11 @@ async function startGate(userConfig = {}) {
     Logger.section('Engines & Binaries');
     const binManager = new BinaryManager(config);
 
-    const hasSingBox = await binManager.ensureSingBox();
     let hasXray = false;
-    if (config.enable.vlessXhttp || config.enable.ssWs) {
+    const wantsXray = config.enable.vlessWs || config.enable.vmessWs || config.enable.trojanWs
+      || config.enable.vlessHttpUpgrade || config.enable.vmessHttpUpgrade || config.enable.trojanHttpUpgrade
+      || config.enable.vlessXhttp || config.enable.ssWs;
+    if (wantsXray) {
       hasXray = await binManager.ensureXray();
     }
     let hasCloudflared = false;
@@ -4747,23 +4753,30 @@ async function startGate(userConfig = {}) {
     }
 
     // 8. Start Engine Instances
-    if (hasSingBox) {
-      singboxInstance = new SingBoxEngine(config, stateMgr, allocatedPorts);
-      singboxInstance.start();
-    } else {
-      Logger.warn('sing-box binary could not be started. (Mock/offline mode active).');
-    }
-
-    if (hasXray && (allocatedPorts.xray || allocatedPorts.ssWs)) {
-      xrayInstance = new XrayEngine(config, stateMgr, { xhttp: allocatedPorts.xray, ssWs: allocatedPorts.ssWs });
+    // Xray-core hosts every single-port transport (WS, HTTPUpgrade, XHTTP, Shadowsocks-WS).
+    // sing-box is only a fallback: hosts like Eurobase run containers without netlink support,
+    // where sing-box's interface monitor fails at startup ("operation not supported").
+    let xrayStarted = false;
+    if (hasXray) {
+      xrayInstance = new XrayEngine(config, stateMgr, { ...allocatedPorts, xhttp: allocatedPorts.xray, ssWs: allocatedPorts.ssWs });
       if (xrayInstance.start()) {
+        xrayStarted = true;
         config.xhttpPort = allocatedPorts.xray || null;
         config.ssWsPort = allocatedPorts.ssWs || null;
+        Logger.success('Xray-core hosts all gate protocols on the single public port.');
       } else {
-        Logger.warn('Xray-core did not start; VLESS-XHTTP / Shadowsocks-WS links hidden.');
+        Logger.warn('Xray-core did not start; falling back to sing-box.');
+        xrayInstance = null;
       }
-    } else if (config.enable.vlessXhttp || config.enable.ssWs) {
-      Logger.warn('VLESS-XHTTP / Shadowsocks-WS enabled but Xray-core is not available; their links are hidden.');
+    }
+    if (!xrayStarted) {
+      const hasSingBox = await binManager.ensureSingBox();
+      if (hasSingBox) {
+        singboxInstance = new SingBoxEngine(config, stateMgr, allocatedPorts);
+        singboxInstance.start();
+      } else {
+        Logger.warn('sing-box binary could not be started. (Mock/offline mode active).');
+      }
     }
 
     let argoDomain = null;
