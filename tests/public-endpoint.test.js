@@ -176,3 +176,59 @@ test('Infrlo uses the default listener and generates HTTPS links from its reques
   assert.equal(gen.publicOrigin, 'https://my-app.infrlo.com');
   assert.equal(generator({ PORT: '25124' }, 'my-app.infrlo.com').config.publicPort, 25124);
 });
+
+test('Altare web subscriptions use HTTPS/443 independently of the allocated listening port', () => {
+  const host = 'blue-knight-gate-meow.go.altare.global';
+  const gen = generator({ PORT: '32591' }, host);
+  assert.equal(gen.config.publicPort, 32591);
+  assert.equal(gen.port, 443);
+  assert.equal(gen.edgeTls, true);
+  assert.equal(gen.publicOrigin, 'https://' + host);
+  const nodes = gen.getAllNodes({ compat: 'full', allowLocalHostLinks: true });
+  assert.equal(nodes.length, 7);
+  for (const node of nodes) {
+    if (node.uri.startsWith('vmess://')) {
+      const uri = JSON.parse(Buffer.from(node.uri.slice(8), 'base64').toString());
+      assert.equal(Number(uri.port), 443);
+      assert.equal(uri.tls, 'tls');
+      assert.equal(uri.allowInsecure, undefined);
+    } else {
+      const uri = new URL(node.uri);
+      assert.equal(uri.hostname, host);
+      assert.equal(uri.port, '443');
+      assert.equal(uri.searchParams.get('security'), 'tls');
+      assert.equal(uri.searchParams.has('allowInsecure'), false);
+    }
+  }
+});
+
+test('Altare direct allocations retain their raw port and protocol support', () => {
+  const host = 'us-dal03.altare.global';
+  const gen = generator({ PORT: '32591' }, host);
+  assert.equal(gen.edgeTls, false);
+  assert.equal(gen.publicOrigin, 'http://' + host + ':32591');
+  assert.ok(gen.generateVlessWs());
+  assert.ok(gen.generateVlessGrpc());
+  // Neither a raw allocation nor an old visit should masquerade as a custom relay.
+  assert.equal(load().testing.bkIsPlatformHost(host), true);
+  assert.equal(load().testing.bkIsPlatformHost('app.go.altare.global'), true);
+});
+
+test('Altare hostname detection checks complete domain boundaries', () => {
+  for (const host of ['go.altare.global.example.com', 'evilgo.altare.global', 'notaltare.global']) {
+    const gen = generator({ PORT: '32591' }, host);
+    assert.equal(gen.edgeTls, false);
+    assert.equal(gen.port, 32591);
+  }
+  assert.equal(load().testing.bkIsPlatformHost('altare.global.example.com'), false);
+  assert.equal(load().testing.bkIsPlatformHost('notaltare.global'), false);
+});
+
+test('explicit public endpoint overrides still win on Altare', () => {
+  const gen = generator({ PORT: '32591', PUBLIC_URL: 'http://us-dal03.altare.global:32591' }, 'app.go.altare.global');
+  assert.equal(gen.host, 'us-dal03.altare.global');
+  assert.equal(gen.publicOrigin, 'http://us-dal03.altare.global:32591');
+  assert.equal(gen.edgeTls, false);
+  const custom = generator({ PORT: '32591', LINK_PORT: '8443', LINK_TLS: 'true' }, 'app.go.altare.global');
+  assert.equal(custom.port, 8443);
+});
